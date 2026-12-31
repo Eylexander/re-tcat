@@ -464,10 +464,11 @@ class _FollowPageState extends State<FollowPage> {
     }
     final route = gtfs.routes[trip.route]!;
     final bus = _bus?.trip == trip.id ? _bus : null;
-    final base = gtfs.tripBase(trip, _stops, DateTime.now()) ?? Gtfs.base(DateTime.now());
-    final times = {for (final s in _stops) s.seq: base + s.secs};
-    final update = store.live[trip.id];
     final now = nowSecs();
+    final base = gtfs.tripBase(trip, _stops, DateTime.now()) ?? Gtfs.base(paris(now));
+    final times = {for (final s in _stops) s.seq: base + s.secs};
+    final live = store.live[trip.id];
+    final update = live != null && times.values.any((t) => live.appliesTo(t, now)) ? live : null;
     // Index of the next stop: from the bus position, else from the (live) times.
     int? delayAt(TripStop s) {
       final d = update?.delayAt(s.seq, times);

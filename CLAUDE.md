@@ -1,8 +1,11 @@
 # CLAUDE.md
 
 Re-TCAT: a Flutter app (Android + iOS) to follow the buses of TCAT, the Troyes Champagne Métropole bus network, live.
-Unofficial. The UI is in French. Same data and rules as the user's Home Assistant integration
-[Eylexander/ha-tcat](https://github.com/Eylexander/ha-tcat) (`custom_components/tcat/tcat.py`): keep them in agreement.
+Unofficial. The UI is in French. The data rules (service days, delays, what counts as a departure) are the
+[contract](https://github.com/Eylexander/tcat-api/blob/main/contract/README.md) shared with
+[tcat-api](https://github.com/Eylexander/tcat-api) (TypeScript) and
+[ha-tcat](https://github.com/Eylexander/ha-tcat) (Python). To change a rule, change it there first, then copy its
+`contract/` (`gtfs.zip`, `cases.json`, `live/`) over `test/contract/` and adapt the three.
 
 ## Toolchain
 
@@ -11,7 +14,8 @@ Flutter 3.47.7 (Dart 3.13). On the Linux PC: Flutter in `~/.bin/flutter`, Androi
 
 ```sh
 flutter analyze
-flutter test                                       # test/feed_test.dart: protobuf, delay rules, CSV, GTFS import
+flutter test                                       # contract_test.dart: the shared cases; feed_test.dart: the rest
+node docs/contract.test.mjs                        # the same cases on the web page's rules
 dart format -l 120 lib test                        # 120-col lines
 flutter build apk --debug --target-platform android-x64     # emulator
 flutter build apk --release --target-platform android-arm64 # → build/app/outputs/flutter-apk/app-release.apk
@@ -39,6 +43,9 @@ flutter build apk --release --target-platform android-arm64 # → build/app/outp
 - geolocator bundles the Play services location client (`NonFreeDep` in the listing). It is never called:
   `locate()` forces Android's `LocationManager`.
 
+`.github/workflows/tests.yml` runs all of that on pull requests, on `main` and every Monday, then again with tcat-api's
+current contract.
+
 ## Data
 
 - **Timetable**: TCAT's GTFS (`gtfsUrl`, transport.data.gouv.fr, ODbL). Each file is valid a few weeks only, so the
@@ -49,19 +56,21 @@ flutter build apk --release --target-platform android-arm64 # → build/app/outp
   - Agency `MASQUE` (internal routes) is dropped. Stops are grouped into **stations** by `parent_station` (both sides
     of the street); a trip's last stop (and `pickup_type = 1`) has `last = 1`: nobody boards there.
   - Service days start at "noon minus 12 h" (`Gtfs.base`), times can exceed 24 h, so departures look at yesterday,
-    today and tomorrow. The device time zone is assumed to be Europe/Paris.
-  - CSV: UTF-8 with BOM, else Latin-1 (TCAT's export used cp1252); quotes are handled (`parseCsvLine`).
+    today and tomorrow. All of it, and every time shown, is Troyes' time (`paris`), whatever the device's time zone.
+  - CSV: UTF-8 with BOM, else Windows-1252 (TCAT's export used to be); quotes are handled (`parseCsvLine`).
+  - An empty timetable is never swapped in (`importGtfs` throws).
 - **Realtime**: three GTFS-RT feeds (`lib/realtime.dart`), polled every 15 s while the app is in the foreground
   (`Store.refresh`, alerts every 2 min). The data.gouv.fr links redirect to `http://94.143.218.42:13486/…`: plain HTTP
   on an IP, hence `usesCleartextTraffic` (Android) and `NSAllowsArbitraryLoads` (iOS). The redirect is resolved once
   per run. `Msg` is a small protobuf wire reader (no protobuf dependency); field numbers are from gtfs-realtime.proto.
   - Vehicle positions: `current_stop_sequence` is always 0 in TCAT's feed, so the bus's place on its trip comes from
     `stop_id` + `current_status`.
-  - Trip updates have no `start_date`: an update only applies to the run of the trip within ±3 h (`_rtMatch`).
-    `TripUpdate.delayAt` follows ha-tcat's `live_delay`: own time or delay, else the closest earlier stop's delay,
-    `gone` when canceled, skipped (TCAT marks detoured stops), or when the update only lists later stops (passed).
+  - Trip updates have no `start_date`: an update only applies to the run of the trip within ±3 h, and for 5 minutes
+    (`TripUpdate.appliesTo`). `TripUpdate.delayAt`: own time or delay (departure, else arrival), else the closest
+    earlier stop's delay, else the trip's; `gone` when canceled, skipped (TCAT marks detoured stops), or when the
+    update only lists later stops (passed).
   - Before a trip starts, its update gives many stops the feed's timestamp: a time shared by several stops of an
-    update is ignored (`_placeholders`), or departures read "à l'arrêt, -14 min". ha-tcat doesn't have this rule yet.
+    update is ignored (`_placeholders`), or departures read "à l'arrêt, -14 min".
   - Live updates sometimes list extra stops with `stop_sequence = 0` (detours): they match no GTFS stop and are ignored.
 
 ## Architecture
@@ -102,8 +111,10 @@ flutter build apk --release --target-platform android-arm64 # → build/app/outp
   `~/.local/bin/xtool install re-tcat-vX-unsigned.ipa` signs it with the user's Apple ID and installs it over USB
   (needs `usbmuxd` and a one-time `xtool auth login`).
   - Tapping a widget opens `retcat://stop?station=…` (`&homeWidget` on iOS, for home_widget), handled in `_ShellState`.
-- **Web** (`docs/index.html`): the same thing in the browser, for following the buses without a phone — one static
-  file (Leaflet inlined CSS, no server, no build step), map + stop search + live departures. Its `script id="tcat"`
+- **Web** (`docs/index.html`): stops and departures in the browser, without a phone — one static
+  file (Leaflet inlined CSS, no server, no build step), map + stop search + departures. Timetable only: browsers refuse
+  TCAT's live feeds (plain HTTP, no cross-origin permission), and the page has no server to fetch them. For live buses in
+  a browser, see Eylexander/tcat-web. Its `script id="tcat"`
   block is the app's data rules (GTFS-RT reader, timetable, `departures`, `delayAt`) in JavaScript: keep it in
   agreement with `lib/`. `node docs/selftest.mjs` runs that block against the live feeds (delay rules, then a real
   load). It reads the data.gouv.fr `r/` links, the only ones that allow cross-origin reads. Hosted with GitHub Pages

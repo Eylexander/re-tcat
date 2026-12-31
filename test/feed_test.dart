@@ -33,7 +33,7 @@ Uint8List pb(List<(int, Object)> fields) {
 }
 
 /// A TripUpdate for trip T with stop updates (seq, time or null, delay or null, skipped).
-TripUpdate update(List<(int, int?, int?, bool)> stops, {bool canceled = false}) => TripUpdate(
+TripUpdate update(List<(int, int?, int?, bool)> stops, {bool canceled = false, int feedTime = 0}) => TripUpdate(
   Msg(
     pb([
       (1, [(1, 'T'), if (canceled) (4, 3)]),
@@ -48,6 +48,7 @@ TripUpdate update(List<(int, int?, int?, bool)> stops, {bool canceled = false}) 
         ),
     ]),
   ),
+  feedTime: feedTime,
 );
 
 void main() {
@@ -69,7 +70,8 @@ void main() {
     expect(parseAlerts(File('test/fixtures/al.pb').readAsBytesSync()), isEmpty);
   });
 
-  test('live delays follow ha-tcat rules', () {
+  // More cases, shared with tcat-api and ha-tcat, in contract_test.dart.
+  test('live delays', () {
     final times = {1: 1000, 2: 1100, 3: 1200, 4: 1300};
     expect(update([(2, 1160, null, false)]).delayAt(2, times), 60); // own predicted time
     expect(update([(2, null, -30, false)]).delayAt(2, times), -30); // own delay, negative
@@ -98,10 +100,10 @@ void main() {
   });
 
   test('imports a GTFS and lists departures', () {
-    final now = DateTime.now();
+    final now = DateTime.now(), epoch = now.millisecondsSinceEpoch ~/ 1000, today = paris(epoch);
     String ymd(DateTime d) => '${d.year}${d.month.toString().padLeft(2, '0')}${d.day.toString().padLeft(2, '0')}';
     String hms(int s) => [s ~/ 3600, s ~/ 60 % 60, s % 60].map((x) => x.toString().padLeft(2, '0')).join(':');
-    final t = now.difference(DateTime(now.year, now.month, now.day, 12)).inSeconds + 12 * 3600;
+    final t = epoch - Gtfs.base(today);
     final files = {
       'routes.txt':
           'route_id,agency_id,route_short_name,route_long_name,route_desc,route_type,route_color,route_text_color\n'
@@ -120,7 +122,7 @@ void main() {
           'T2,${hms(t + 300)},${hms(t + 300)},0:C1,1\nT2,${hms(t + 700)},${hms(t + 700)},0:A2,2\n'
           'T3,${hms(t + 100)},${hms(t + 100)},0:A1,1\nT3,${hms(t + 200)},${hms(t + 200)},0:B1,2\n',
       'calendar.txt': 'service_id,monday,tuesday,wednesday,thursday,friday,saturday,sunday,start_date,end_date\n',
-      'calendar_dates.txt': 'service_id,date,exception_type\nS,${ymd(now)},1\n',
+      'calendar_dates.txt': 'service_id,date,exception_type\nS,${ymd(today)},1\n',
       'shapes.txt': 'shape_id,shape_pt_lat,shape_pt_lon,shape_pt_sequence\nSH,48.29,4.07,0\nSH,48.31,4.05,1\n',
     };
     final archive = Archive();
@@ -138,14 +140,14 @@ void main() {
 
     expect(g.routes.keys, ['3']); // MASQUE hidden
     expect(g.stations.keys.toSet(), {'1:A', '0:B1', '0:C1'});
-    expect(g.validTo, ymd(now));
+    expect(g.validTo, ymd(today));
     // T2 ends at HOCHE: nobody boards there, so only T1 leaves.
     final live = {
-      'T1': update([(1, null, 120, false)]),
+      'T1': update([(1, null, 120, false)], feedTime: epoch),
     };
     final deps = g.departures('1:A', now, live);
     expect(deps.map((d) => (d.trip, d.terminus, d.delay)), [('T1', 'BARBEREY', 120)]);
-    expect(deps.single.time, Gtfs.base(now) + t + 600 + 120);
+    expect(deps.single.time, epoch + 600 + 120);
     expect(g.departures('0:C1', now, {}).map((d) => d.trip), ['T2']);
     // A widget following line 3 toward BARBEREY (direction_id 0) at HOCHE.
     expect(groupDirections(g.stationDirections()), {
