@@ -55,9 +55,10 @@ String iosAppGroup() {
 }
 
 /// The first App Group in a provisioning profile (a signed plist, its XML readable as is).
-String? groupFromProfile(String profile) => RegExp(
-  r'<key>com\.apple\.security\.application-groups</key>\s*<array>\s*<string>([^<]+)</string>',
-).firstMatch(profile)?.group(1);
+String? groupFromProfile(String profile) =>
+    RegExp(r'<key>com\.apple\.security\.application-groups</key>\s*<array>\s*<string>([^<]+)</string>')
+        .firstMatch(profile)
+        ?.group(1);
 
 Future<void> setupHomeWidget() async {
   if (Platform.isIOS) await HomeWidget.setAppGroupId(iosAppGroup());
