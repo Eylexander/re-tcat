@@ -181,6 +181,9 @@ private func stopURL(_ data: WidgetData?) -> URL? {
   return URL(string: "retcat://stop?station=\(query)&homeWidget")
 }
 
+/// Times are Troyes' time, wherever the phone is.
+private let troyes = TimeZone(identifier: "Europe/Paris") ?? .current
+
 private func upcoming(_ data: WidgetData, at date: Date) -> [Departure] {
   data.deps.filter { $0.at >= date.timeIntervalSince1970 - 30 }
 }
@@ -230,7 +233,7 @@ struct DeparturesView: View {
             }
             Spacer(minLength: 2)
             if d.rt { LiveMark() }
-            Text(Date(timeIntervalSince1970: d.at), style: .time).font(.subheadline.bold()).monospacedDigit()
+            Text(Date(timeIntervalSince1970: d.at), style: .time).environment(\.timeZone, troyes).font(.subheadline.bold()).monospacedDigit()
           }
         }
       } else {
@@ -263,7 +266,7 @@ struct NextBusView: View {
               LineBadge(d: d)
               Spacer(minLength: 2)
               if d.rt { LiveMark() }
-              Text(Date(timeIntervalSince1970: d.at), style: .time).font(.headline).monospacedDigit()
+              Text(Date(timeIntervalSince1970: d.at), style: .time).environment(\.timeZone, troyes).font(.headline).monospacedDigit()
             }
             Text(d.h).font(.caption).lineLimit(1)
           } else {

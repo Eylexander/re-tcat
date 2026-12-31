@@ -17,8 +17,21 @@ const gtfsUrl = 'https://transport.data.gouv.fr/resources/79847/download';
 /// TCAT's internal routes (relief buses, workshop...).
 const _hiddenAgency = 'MASQUE';
 
-/// A live update only applies to the run of a trip nearest to now: the feed has no start_date.
-const _rtMatch = 3 * 3600;
+/// The clock in Troyes at [epoch] seconds, whatever the phone's time zone: a UTC DateTime whose fields are Troyes' time.
+/// shortcut: the EU's rule (summer time from the last Sunday of March to the last one of October, at 01:00 UTC); use
+/// package:timezone if it ever changes.
+DateTime paris(int epoch) {
+  final utc = DateTime.fromMillisecondsSinceEpoch(epoch * 1000, isUtc: true);
+  DateTime change(int month) {
+    final last = DateTime.utc(utc.year, month, 31, 1);
+    return last.subtract(Duration(days: last.weekday % 7));
+  }
+
+  final summer = !utc.isBefore(change(3)) && utc.isBefore(change(10));
+  return utc.add(Duration(hours: summer ? 2 : 1));
+}
+
+int _epoch(DateTime t) => t.millisecondsSinceEpoch ~/ 1000;
 
 class Line {
   Line(Row r)
@@ -115,17 +128,27 @@ class Gtfs {
 
   /// No service day left: this timetable must be replaced even if the version check sees nothing new, or every stop
   /// shows "aucun bus dans les 4 prochaines heures".
-  bool get expired => validTo.isNotEmpty && _ymd(DateTime.now()).compareTo(validTo) > 0;
+  bool get expired => validTo.isNotEmpty && _ymd(paris(_epoch(DateTime.now()))).compareTo(validTo) > 0;
 
   static Gtfs? open(String path) =>
       File(path).existsSync() ? Gtfs._(sqlite3.open(path, mode: OpenMode.readOnly)) : null;
 
   void close() => db.close();
 
-  /// Service day start ("noon minus 12 h", as GTFS defines it, so DST days work) in epoch seconds.
-  /// ponytail: device time zone, assumed to be Europe/Paris like TCAT's agency_timezone.
-  static int base(DateTime day) =>
-      DateTime(day.year, day.month, day.day, 12).millisecondsSinceEpoch ~/ 1000 - 12 * 3600;
+  /// Service day start ("noon minus 12 h" in Troyes, as GTFS defines it, so DST days work) in epoch seconds. [day] is
+  /// a date in Troyes ([paris]).
+  static int base(DateTime day) {
+    final noon = _epoch(DateTime.utc(day.year, day.month, day.day, 12));
+    return noon - paris(noon).hour * 3600; // noon UTC reads 13:00 or 14:00 there
+  }
+
+  /// Yesterday, today and tomorrow in Troyes: times can exceed 24 h.
+  static List<DateTime> _days(int now) {
+    final today = paris(now);
+    return [
+      for (final plus in const [-1, 0, 1]) DateTime.utc(today.year, today.month, today.day + plus),
+    ];
+  }
 
   Set<String> services(DateTime day) {
     final ymd = _ymd(day);
@@ -159,11 +182,10 @@ class Gtfs {
   /// The service day start of the run of [trip] nearest to [now] (yesterday's late trips, today, tomorrow).
   int? tripBase(Trip trip, List<TripStop> stops, DateTime now) {
     if (stops.isEmpty) return null;
-    final mid = now.millisecondsSinceEpoch ~/ 1000 - (stops.first.secs + stops.last.secs) ~/ 2;
+    final mid = _epoch(now) - (stops.first.secs + stops.last.secs) ~/ 2;
     final bases = [
-      for (final offset in const [-1, 0, 1])
-        if (services(DateTime(now.year, now.month, now.day + offset)).contains(trip.service))
-          base(DateTime(now.year, now.month, now.day + offset)),
+      for (final day in _days(_epoch(now)))
+        if (services(day).contains(trip.service)) base(day),
     ]..sort((a, b) => (a - mid).abs().compareTo((b - mid).abs()));
     return bases.firstOrNull;
   }
@@ -183,17 +205,16 @@ class Gtfs {
     Set<String>? onlyRoutes,
     String? direction,
   }) {
-    final t = now.millisecondsSinceEpoch ~/ 1000;
+    final t = _epoch(now);
     final out = <Departure>[];
     final timesCache = <String, Map<int, int>>{};
-    for (final offset in const [-1, 0, 1]) {
-      final day = DateTime(now.year, now.month, now.day + offset);
+    for (final day in _days(t)) {
       final b = base(day), services = this.services(day);
       final rows = db.select(
         'SELECT st.trip, st.seq, st.secs, t.route, t.service, t.dir, t.terminus FROM stop_times st '
         'JOIN stops s ON s.id = st.stop JOIN trips t ON t.id = st.trip '
         'WHERE s.station = ? AND st.last = 0 AND st.secs BETWEEN ? AND ?',
-        [station, t - b - _rtMatch, t - b + hours * 3600],
+        [station, t - b - TripUpdate.rtMatch, t - b + hours * 3600 + TripUpdate.rtMatch], // buses may be early
       );
       for (final r in rows) {
         if (!services.contains(r['service'])) continue;
@@ -203,7 +224,7 @@ class Gtfs {
         final planned = b + (r['secs'] as int);
         int? delay;
         final u = live[r['trip']];
-        if (u != null && (planned - t).abs() < _rtMatch) {
+        if (u != null && u.appliesTo(planned, t)) {
           final times = timesCache[r['trip']] ??= {
             for (final s in db.select('SELECT seq, secs FROM stop_times WHERE trip = ?', [r['trip']]))
               s['seq'] as int: b + (s['secs'] as int),
@@ -222,7 +243,10 @@ class Gtfs {
         if (d.time >= t - 30 && d.time <= t + hours * 3600) out.add(d);
       }
     }
-    out.sort((a, b) => a.time.compareTo(b.time));
+    out.sort((a, b) {
+      if (a.time != b.time) return a.time - b.time;
+      return a.scheduled != b.scheduled ? a.scheduled - b.scheduled : a.trip.compareTo(b.trip);
+    });
     return out.take(count).toList();
   }
 
@@ -468,6 +492,7 @@ void importGtfs(Uint8List zip, String path, String source) {
     CREATE INDEX shapes_id ON shapes(id, seq);
   ''');
   db.close();
+  if (servedStops.isEmpty || to.isEmpty) throw const FormatException('the timetable is empty'); // keep the current one
   File(tmp).renameSync(path);
 }
 
@@ -478,13 +503,18 @@ int _secs(String hms) {
 
 double _d(String? s) => double.tryParse(s ?? '') ?? 0;
 
-/// CSV rows as maps keyed by the header. UTF-8 (BOM allowed), else Windows-1252-ish, which TCAT's export used to be.
+/// Windows-1252 where it differs from Latin-1, from 0x80 to 0x9F.
+const _cp1252 =
+    '\u20AC\u0081\u201A\u0192\u201E\u2026\u2020\u2021\u02C6\u2030\u0160\u2039\u0152\u008D\u017D\u008F'
+    '\u0090\u2018\u2019\u201C\u201D\u2022\u2013\u2014\u02DC\u2122\u0161\u203A\u0153\u009D\u017E\u0178';
+
+/// CSV rows as maps keyed by the header. UTF-8 (BOM allowed), else Windows-1252, which TCAT's export used to be.
 Iterable<Map<String, String>> _csv(List<int> bytes) sync* {
   String text;
   try {
     text = utf8.decode(bytes);
   } on FormatException {
-    text = latin1.decode(bytes);
+    text = String.fromCharCodes(bytes.map((b) => b >= 0x80 && b < 0xA0 ? _cp1252.codeUnitAt(b - 0x80) : b));
   }
   if (text.startsWith('﻿')) text = text.substring(1);
   List<String>? header;

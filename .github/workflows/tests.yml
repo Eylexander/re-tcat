@@ -1,0 +1,38 @@
+name: Tests
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  schedule:
+    - cron: "0 5 * * 1" # the shared contract may change while this repository doesn't
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  tests:
+    runs-on: ubuntu-latest
+    env:
+      TZ: Pacific/Auckland # the phone's time zone must not matter
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: "3.47.7"
+          channel: stable
+          cache: true
+
+      - run: flutter pub get
+      - run: flutter analyze
+      - run: flutter test
+      - run: node docs/contract.test.mjs
+
+      - name: The shared contract, as it is now in tcat-api
+        run: |
+          curl -fsSL https://github.com/Eylexander/tcat-api/archive/refs/heads/main.tar.gz |
+            tar xz --strip-components=2 -C test/contract tcat-api-main/contract
+          flutter test test/contract_test.dart
+          node docs/contract.test.mjs

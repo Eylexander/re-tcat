@@ -91,7 +91,7 @@ class Vehicle {
       bearing = v.msg(2).float(3),
       speed = v.msg(2).float(5),
       seq = v.integer(3),
-      status = Status.values[v.integer(4).clamp(0, 2)],
+      status = v.has(4) ? Status.values[v.integer(4).clamp(0, 2)] : Status.inTransit, // the proto's default
       time = v.integer(5),
       stopId = v.str(7),
       id = v.msg(8).str(1),
@@ -108,12 +108,14 @@ class Vehicle {
 }
 
 class StopUpdate {
-  StopUpdate(Msg s)
+  StopUpdate(Msg s) : this._(s, _event(s));
+
+  StopUpdate._(Msg s, Msg event)
     : seq = s.integer(1),
       stopId = s.str(4),
       skipped = s.integer(5) == 1,
-      time = _time(s.msg(3)) ?? _time(s.msg(2)),
-      delay = _delay(s.msg(3)) ?? _delay(s.msg(2));
+      time = event.has(2) ? event.integer(2) : null,
+      delay = event.has(1) ? event.integer(1).toSigned(32) : null;
 
   final int seq;
   final String stopId;
@@ -122,12 +124,17 @@ class StopUpdate {
   /// Predicted epoch seconds (departure, else arrival), or the delay in seconds, when given.
   final int? time, delay;
 
-  static int? _time(Msg e) => e.has(2) ? e.integer(2) : null;
-  static int? _delay(Msg e) => e.has(1) ? e.integer(1).toSigned(32) : null;
+  /// The departure, else the arrival: never the time of one with the delay of the other.
+  static Msg _event(Msg s) {
+    final departure = s.msg(3);
+    return departure.has(1) || departure.has(2) ? departure : s.msg(2);
+  }
 }
 
+/// What to believe of an update is the contract shared with tcat-api and ha-tcat, checked by test/contract_test.dart:
+/// https://github.com/Eylexander/tcat-api/blob/main/contract/README.md
 class TripUpdate {
-  TripUpdate(Msg t)
+  TripUpdate(Msg t, {required this.feedTime})
     : trip = t.msg(1).str(1),
       canceled = t.msg(1).integer(4) == 3,
       delay = t.has(5) ? t.integer(5).toSigned(32) : null,
@@ -137,6 +144,14 @@ class TripUpdate {
   final bool canceled;
   final int? delay;
   final List<StopUpdate> stops;
+
+  /// When TCAT produced the feed, in epoch seconds.
+  final int feedTime;
+
+  /// Whether this update is recent (5 minutes) and about the run scheduled at [planned], rather than yesterday's or
+  /// tomorrow's: the feed has no start_date.
+  bool appliesTo(int planned, int now) => now - feedTime <= 5 * 60 && (planned - now).abs() < rtMatch;
+  static const rtMatch = 3 * 3600;
 
   /// Before a trip starts, TCAT gives many of its stops the feed's timestamp as their time: a time shared by several
   /// stops of the update is a placeholder, not a prediction (it would show "à l'arrêt, -14 min").
@@ -151,22 +166,23 @@ class TripUpdate {
   /// Seconds late (negative: early) at stop [seq] of this trip, null if the update says nothing about it, or [gone]
   /// if the bus won't stop there (canceled, stop skipped, already passed). [times] are the trip's scheduled epoch
   /// seconds by stop_sequence: a stop without its own update takes the delay of the closest earlier one (GTFS-RT).
-  /// Same rules as `live_delay` in Eylexander/ha-tcat, so the app and Home Assistant agree.
+  /// Entries that are not in [times] are ignored: TCAT lists detour stops with stop_sequence 0.
   int? delayAt(int seq, Map<int, int> times) {
     if (canceled) return gone;
-    int? before;
+    int? before, first;
     for (final s in stops) {
-      final at = s.time == null || _placeholders.contains(s.time)
-          ? s.delay
-          : (times[s.seq] == null ? null : s.time! - times[s.seq]!);
-      if (s.seq == seq) {
-        if (s.skipped) return gone;
-        if (at != null) return at;
-      }
-      if (s.seq < seq && at != null) before = at;
+      final planned = times[s.seq];
+      if (planned == null) continue;
+      if (first == null || s.seq < first) first = s.seq;
+      if (s.seq > seq) continue;
+      if (s.seq == seq && s.skipped) return gone;
+      final late = s.time == null || _placeholders.contains(s.time) ? s.delay : s.time! - planned;
+      if (late == null) continue;
+      if (s.seq == seq) return late;
+      before = late;
     }
     if (before != null) return before;
-    if (stops.isNotEmpty && stops.every((s) => s.seq > seq)) return gone;
+    if (first != null && first > seq) return gone; // only later stops are listed
     return delay;
   }
 
@@ -196,10 +212,12 @@ class Alert {
   }
 }
 
-/// A decoded feed: its timestamp (epoch seconds) and entities.
+/// A decoded feed: its timestamp (epoch seconds) and entities, without the deleted ones.
 ({int time, Iterable<Msg> entities}) _feed(Uint8List bytes) {
   final m = Msg(bytes);
-  return (time: m.msg(1).integer(3), entities: m.all(2).where((e) => e.integer(2) == 0));
+  final time = m.msg(1).integer(3);
+  if (time == 0) throw const FormatException('not a GTFS-RT feed');
+  return (time: time, entities: m.all(2).where((e) => e.integer(2) == 0));
 }
 
 List<Vehicle> parseVehicles(Uint8List bytes) => [
@@ -207,10 +225,13 @@ List<Vehicle> parseVehicles(Uint8List bytes) => [
     if (e.has(4) && e.msg(4).has(2)) Vehicle(e.msg(4)),
 ];
 
-Map<String, TripUpdate> parseTripUpdates(Uint8List bytes) => {
-  for (final e in _feed(bytes).entities)
-    if (e.has(3)) e.msg(3).msg(1).str(1): TripUpdate(e.msg(3)),
-};
+Map<String, TripUpdate> parseTripUpdates(Uint8List bytes) {
+  final feed = _feed(bytes);
+  return {
+    for (final e in feed.entities)
+      if (e.has(3)) e.msg(3).msg(1).str(1): TripUpdate(e.msg(3), feedTime: feed.time),
+  };
+}
 
 List<Alert> parseAlerts(Uint8List bytes) => [
   for (final e in _feed(bytes).entities)

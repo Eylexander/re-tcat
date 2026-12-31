@@ -30,7 +30,7 @@ class LineBadge extends StatelessWidget {
 int nowSecs() => DateTime.now().millisecondsSinceEpoch ~/ 1000;
 
 String clock(int epoch) {
-  final t = DateTime.fromMillisecondsSinceEpoch(epoch * 1000);
+  final t = paris(epoch);
   return '${t.hour.toString().padLeft(2, '0')}:${t.minute.toString().padLeft(2, '0')}';
 }
 
@@ -155,7 +155,7 @@ class AlertCard extends StatelessWidget {
 /// Lowercase without accents, for searching stop names.
 String fold(String s) {
   const from = 'àâäéèêëîïôöùûüÿç', to = 'aaaeeeeiioouuuyc';
-  final l = s.toLowerCase();
+  final l = s.toLowerCase().replaceAll('œ', 'oe');
   final b = StringBuffer();
   for (final c in l.split('')) {
     final i = from.indexOf(c);

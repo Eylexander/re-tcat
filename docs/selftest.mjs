@@ -1,5 +1,5 @@
-// Checks site/index.html's data layer against TCAT's live feeds: `node site/selftest.mjs`.
-// It runs the page's own script, so the delay rules are tested where they are used (the app has test/feed_test.dart).
+// Checks docs/index.html's data layer against TCAT's live feeds: `node docs/selftest.mjs`.
+// It runs the page's own script. The rules shared with the other projects are in contract.test.mjs.
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 

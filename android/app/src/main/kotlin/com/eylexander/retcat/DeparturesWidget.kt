@@ -19,6 +19,7 @@ import org.json.JSONObject
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.util.TimeZone
 
 /**
  * The next buses at the widget's stop (lib/widget.dart documents the data). Each widget has its picks, chosen in
@@ -172,6 +173,9 @@ private fun departureRow(context: Context, d: JSONObject): RemoteViews {
     return row
 }
 
-private fun clock(epoch: Long) = SimpleDateFormat("HH:mm", Locale.FRANCE).format(Date(epoch * 1000))
+/** The time in Troyes, wherever the phone is. */
+private fun clock(epoch: Long) = SimpleDateFormat("HH:mm", Locale.FRANCE)
+    .apply { timeZone = TimeZone.getTimeZone("Europe/Paris") }
+    .format(Date(epoch * 1000))
 
 private fun parse(hex: String, fallback: Int) = runCatching { Color.parseColor(hex) }.getOrDefault(fallback)

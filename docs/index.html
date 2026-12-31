@@ -1,7 +1,9 @@
 <!-- Re-TCAT on the web: one static file, no server and no build step. Deliberately without <html>/<head>/<body>
      wrappers so the same file can be published as a Claude artifact, which adds them; browsers imply them anyway.
      The data layer below (script id="tcat") is the app's own rules (lib/gtfs.dart, lib/realtime.dart) in JavaScript:
-     keep it in agreement with the app and with Eylexander/ha-tcat. site/selftest.mjs runs it against the live feeds. -->
+     docs/contract.test.mjs checks both against the cases shared with tcat-api and ha-tcat, docs/selftest.mjs runs it
+     against the live feeds. Browsers can't read TCAT's live feeds (see FEEDS): the page shows the timetable. -->
+<meta charset="utf-8">
 <title>Re-TCAT</title>
 <meta name="claude:viewport-fit-sides" content="cover">
 <meta name="description" content="Les bus TCAT de Troyes en temps réel, dans le navigateur.">
@@ -947,7 +949,7 @@ svg.leaflet-image-layer.leaflet-interactive path {
       <footer class="pad">
         <span id="valid"></span>
         Données TCAT / Troyes Champagne Métropole via
-        <a href="https://transport.data.gouv.fr/datasets/donnees-tcat-troyes-champagne-metropole" target="_blank" rel="noopener">transport.data.gouv.fr</a>
+        <a href="https://transport.data.gouv.fr/datasets/donnees-tcat-troyes-champagne-metropole-1" target="_blank" rel="noopener">transport.data.gouv.fr</a>
         (ODbL). Application non officielle.
       </footer>
     </div>
@@ -958,10 +960,12 @@ svg.leaflet-image-layer.leaflet-interactive path {
 // The app's data rules, in the browser: GTFS-RT wire reading, the GTFS timetable, and the departures of a stop.
 // Mirrors lib/realtime.dart and lib/gtfs.dart. Field numbers are from gtfs-realtime.proto.
 var TCAT = (() => {
-  // The data.gouv.fr "r/" links: stable, and they allow cross-origin reads on both hops of the redirect
-  // (transport.data.gouv.fr itself does not, so the app's own gtfsUrl cannot be used from a page).
+  // The data.gouv.fr "r/" links. For the timetable, both hops of the redirect allow cross-origin reads
+  // (transport.data.gouv.fr itself does not, so the app's own gtfsUrl cannot be used from a page). For the live feeds,
+  // the second hop is TCAT's own server, in plain HTTP and without that permission: browsers refuse it, so the page
+  // shows the timetable only. selftest.mjs, which is not a browser, does read them.
   // shortcut: the GTFS link is the resource id behind TCAT's dataset; if TCAT ever replaces the resource instead of
-  // the file, update it from https://transport.data.gouv.fr/datasets/donnees-tcat-troyes-champagne-metropole.
+  // the file, update it from https://transport.data.gouv.fr/datasets/donnees-tcat-troyes-champagne-metropole-1.
   const FEEDS = {
     gtfs: 'https://www.data.gouv.fr/api/1/datasets/r/764e07f3-4297-44ac-810e-f3db295dbef6',
     vehicles: 'https://www.data.gouv.fr/api/1/datasets/r/98230d13-cccb-4c27-b0bc-d1b9341ca77b',
@@ -969,6 +973,7 @@ var TCAT = (() => {
   };
   const HIDDEN_AGENCY = 'MASQUE';   // TCAT's internal routes (relief buses, workshop)
   const RT_MATCH = 3 * 3600;        // a live update applies to the run of a trip within ±3 h: the feed has no date
+  const LIVE_MAX_AGE = 5 * 60;      // older predictions are ignored
   const GONE = -(2 ** 40);          // the bus will not stop there
   const DAYS = ['monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday', 'sunday'];
 
@@ -981,6 +986,7 @@ var TCAT = (() => {
       const varint = () => {
         let r = 0n, shift = 0n;
         for (;;) {
+          if (pos >= b.length) throw new Error('message protobuf tronqué');
           const x = b[pos++];
           r |= BigInt(x & 0x7f) << shift;
           if (x < 0x80) return r;
@@ -1012,11 +1018,11 @@ var TCAT = (() => {
   }
 
   /** The entities of a feed, dropping the deleted ones. */
-  const entities = (bytes) => new Msg(bytes).all(2).filter((e) => e.int(2) === 0);
+  const entities = (m) => m.all(2).filter((e) => e.int(2) === 0);
 
   function parseVehicles(bytes) {
     const out = [];
-    for (const e of entities(bytes)) {
+    for (const e of entities(new Msg(bytes))) {
       if (!e.has(4) || !e.msg(4).has(2)) continue;
       const v = e.msg(4), trip = v.msg(1), p = v.msg(2);
       out.push({
@@ -1031,16 +1037,18 @@ var TCAT = (() => {
 
   /** Live predictions by trip id. */
   function parseTripUpdates(bytes) {
-    const out = new Map();
-    for (const e of entities(bytes)) {
+    const out = new Map(), feed = new Msg(bytes), at = feed.msg(1).int(3);
+    if (!at) throw new Error('ce n\'est pas un flux GTFS-RT');
+    for (const e of entities(feed)) {
       if (!e.has(3)) continue;
       const t = e.msg(3), trip = t.msg(1);
       const stops = t.all(2).map((s) => {
-        const arr = s.msg(2), dep = s.msg(3);
+        // The departure, else the arrival: never the time of one with the delay of the other.
+        const dep = s.msg(3), event = dep.has(1) || dep.has(2) ? dep : s.msg(2);
         return {
           seq: s.int(1), stopId: s.str(4), skipped: s.int(5) === 1,
-          time: dep.has(2) ? dep.int(2) : (arr.has(2) ? arr.int(2) : null),
-          delay: dep.has(1) ? dep.i32(1) : (arr.has(1) ? arr.i32(1) : null),
+          time: event.has(2) ? event.int(2) : null,
+          delay: event.has(1) ? event.i32(1) : null,
         };
       });
       // Before a trip starts, TCAT gives many of its stops the feed's timestamp: a time shared by several stops of
@@ -1051,7 +1059,7 @@ var TCAT = (() => {
         if (seen.has(s.time)) placeholders.add(s.time); else seen.add(s.time);
       }
       out.set(trip.str(1), {
-        trip: trip.str(1), canceled: trip.int(4) === 3,
+        at, trip: trip.str(1), canceled: trip.int(4) === 3,
         delay: t.has(5) ? t.i32(5) : null, stops, placeholders,
       });
     }
@@ -1061,24 +1069,26 @@ var TCAT = (() => {
   /**
    * Seconds late (negative: early) at stop [seq], null when the update says nothing about it, GONE when the bus
    * will not stop there (canceled, skipped, already passed). [sched] gives a stop's scheduled epoch seconds.
-   * Same rules as `live_delay` in Eylexander/ha-tcat and TripUpdate.delayAt in the app.
+   * Entries that match no scheduled stop are ignored: TCAT lists detour stops with stop_sequence 0.
+   * The rules are shared with the app, tcat-api and ha-tcat, and checked by contract.test.mjs:
+   * https://github.com/Eylexander/tcat-api/blob/main/contract/README.md
    */
   function delayAt(u, seq, sched) {
     if (u.canceled) return GONE;
-    let before = null;
+    let before = null, first = Infinity;
     for (const s of u.stops) {
       const planned = sched(s.seq);
-      const at = (s.time == null || u.placeholders.has(s.time))
-        ? s.delay
-        : (planned == null ? null : s.time - planned);
-      if (s.seq === seq) {
-        if (s.skipped) return GONE;
-        if (at != null) return at;
-      }
-      if (s.seq < seq && at != null) before = at;
+      if (planned == null) continue;
+      first = Math.min(first, s.seq);
+      if (s.seq > seq) continue;
+      if (s.seq === seq && s.skipped) return GONE;
+      const late = s.time == null || u.placeholders.has(s.time) ? s.delay : s.time - planned;
+      if (late == null) continue;
+      if (s.seq === seq) return late;
+      before = late;
     }
     if (before != null) return before;
-    if (u.stops.length && u.stops.every((s) => s.seq > seq)) return GONE;
+    if (first > seq && first < Infinity) return GONE;   // only later stops are listed
     return u.delay;
   }
 
@@ -1163,7 +1173,12 @@ var TCAT = (() => {
     const p = hms.trim().split(':');
     return +p[0] * 3600 + +p[1] * 60 + +p[2];
   };
-  const ymd = (d) => `${d.getFullYear()}${`${d.getMonth() + 1}`.padStart(2, '0')}${`${d.getDate()}`.padStart(2, '0')}`;
+  /** The clock in Troyes, wherever the reader is: a Date whose UTC fields are Troyes' time. */
+  const troyes = new Intl.DateTimeFormat('sv-SE', { timeZone: 'Europe/Paris', dateStyle: 'short', timeStyle: 'medium' });
+  const paris = (date) => new Date(`${troyes.format(date).replace(' ', 'T')}Z`);
+  /** Midnight UTC of the date in Troyes, [plus] days later. */
+  const dayOf = (date, plus = 0) => { const d = paris(date); d.setUTCHours(0, 0, 0, 0); d.setUTCDate(d.getUTCDate() + plus); return d; };
+  const ymd = (day) => day.toISOString().slice(0, 10).replaceAll('-', '');
   const push = (map, key, v) => { const l = map.get(key); if (l) l.push(v); else map.set(key, [v]); };
 
   /** The timetable: lines, stops grouped into stations, trips and their times, service days. */
@@ -1271,13 +1286,16 @@ var TCAT = (() => {
     }
 
     /** No service day left: the page must be reloaded to get TCAT's new file. */
-    get expired() { return this.validTo !== '' && ymd(new Date()) > this.validTo; }
+    get expired() { return this.validTo !== '' && ymd(dayOf(new Date())) > this.validTo; }
 
-    /** Service day start ("noon minus 12 h", so DST days work), in epoch seconds. Assumes Europe/Paris. */
-    static base(day) { return new Date(day.getFullYear(), day.getMonth(), day.getDate(), 12).getTime() / 1000 - 12 * 3600; }
+    /** Service day start ("noon minus 12 h" in Troyes, so DST days work), in epoch seconds. */
+    static base(day) {
+      const noon = day.getTime() / 1000 + 12 * 3600;
+      return noon - paris(new Date(noon * 1000)).getUTCHours() * 3600;   // noon UTC reads 13:00 or 14:00 there
+    }
 
     services(day) {
-      const d = ymd(day), weekday = (day.getDay() + 6) % 7;
+      const d = ymd(day), weekday = (day.getUTCDay() + 6) % 7;
       const on = new Set();
       for (const c of this.calendar) {
         if (c.start <= d && d <= c.end && c.days[weekday] === '1') on.add(c.service);
@@ -1303,10 +1321,10 @@ var TCAT = (() => {
       const at = this.byStation.get(station) || [];
       const out = [];
       for (const offset of [-1, 0, 1]) {
-        const day = new Date(now.getFullYear(), now.getMonth(), now.getDate() + offset);
+        const day = dayOf(now, offset);
         const b = Gtfs.base(day), services = this.services(day);
         for (const r of at) {
-          if (r.secs < t - b - RT_MATCH || r.secs > t - b + hours * 3600) continue;
+          if (r.secs < t - b - RT_MATCH || r.secs > t - b + hours * 3600 + RT_MATCH) continue;
           const trip = this.trips.get(r.trip);
           if (!services.has(trip.service)) continue;
           const route = this.routes.get(trip.route);
@@ -1314,7 +1332,7 @@ var TCAT = (() => {
           const scheduled = b + r.secs;
           let delay = null;
           const u = live.get(r.trip);
-          if (u && Math.abs(scheduled - t) < RT_MATCH) {
+          if (u && t - u.at <= LIVE_MAX_AGE && Math.abs(scheduled - t) < RT_MATCH) {
             const tt = this.tripTimes.get(r.trip);
             delay = delayAt(u, r.seq, (seq) => (tt.has(seq) ? b + tt.get(seq) : null));
             if (delay === GONE) continue;
@@ -1324,7 +1342,7 @@ var TCAT = (() => {
           out.push({ route, trip: r.trip, terminus: trip.terminus, seq: r.seq, scheduled, delay, time });
         }
       }
-      out.sort((a, b) => a.time - b.time);
+      out.sort((a, b) => a.time - b.time || a.scheduled - b.scheduled || (a.trip < b.trip ? -1 : 1));
       return out.slice(0, count);
     }
   }
@@ -1333,7 +1351,9 @@ var TCAT = (() => {
 
   /** Downloads TCAT's GTFS (2.5 MB) and indexes it. shapes.txt is skipped: the page draws no route lines. */
   async function loadTimetable() {
-    const zip = new Uint8Array(await (await fetch(FEEDS.gtfs)).arrayBuffer());
+    return parseTimetable(new Uint8Array(await (await fetch(FEEDS.gtfs)).arrayBuffer()));
+  }
+  async function parseTimetable(zip) {
     const want = new Set(['routes.txt', 'trips.txt', 'stop_times.txt', 'stops.txt', 'calendar.txt', 'calendar_dates.txt']);
     return new Gtfs(await unzip(zip, want));
   }
@@ -1344,9 +1364,9 @@ var TCAT = (() => {
   });
 
   /** Lowercase without accents, for searching stop names. */
-  const fold = (s) => s.toLowerCase().normalize('NFD').replace(/[̀-ͯ]/g, '');
+  const fold = (s) => s.toLowerCase().normalize('NFD').replace(/[̀-ͯ]/g, '').replaceAll('œ', 'oe');
 
-  return { FEEDS, GONE, Gtfs, Msg, delayAt, fold, loadTimetable, parseTripUpdates, parseVehicles, refresh, ymd };
+  return { FEEDS, GONE, Gtfs, Msg, delayAt, fold, loadTimetable, parseTimetable, parseTripUpdates, parseVehicles, refresh };
 })();
 if (typeof module !== 'undefined') module.exports = TCAT;   // so site/selftest.mjs can run the same code
 </script>
@@ -1434,7 +1454,7 @@ if (typeof module !== 'undefined') module.exports = TCAT;   // so site/selftest.
   // --- panel ---
   const esc = (s) => String(s).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
   const badge = (r, big) => `<span class="badge${big ? ' big' : ''}" style="background:${r.color};color:${r.text}">${esc(r.short)}</span>`;
-  const clock = (epoch) => new Date(epoch * 1000).toLocaleTimeString('fr-FR', { hour: '2-digit', minute: '2-digit' });
+  const clock = (epoch) => new Date(epoch * 1000).toLocaleTimeString('fr-FR', { hour: '2-digit', minute: '2-digit', timeZone: 'Europe/Paris' });
 
   /** "à l'arrêt", "3 min", or the clock time after an hour — the app's wording. */
   function until(epoch) {
@@ -1456,7 +1476,7 @@ if (typeof module !== 'undefined') module.exports = TCAT;   // so site/selftest.
 
   function statusText() {
     if (!gtfs) return 'Téléchargement des horaires…';
-    if (!liveTime) return offline ? 'Temps réel indisponible' : 'Connexion au temps réel…';
+    if (!liveTime) return offline ? 'Horaires théoriques · le temps réel de TCAT ne se lit pas depuis un navigateur' : 'Connexion au temps réel…';
     const age = Math.floor(Date.now() / 1000) - liveTime;
     const when = age < 60 ? `il y a ${age} s` : `il y a ${Math.floor(age / 60)} min`;
     const count = `${vehicles.length} bus en ligne`;
@@ -1491,8 +1511,8 @@ if (typeof module !== 'undefined') module.exports = TCAT;   // so site/selftest.
   function drawList() {
     const list = $('list');
     if (!gtfs) {
-      list.innerHTML = '<p class="note">La page télécharge les horaires TCAT (2,5 Mo) puis suit les bus en direct, '
-        + 'comme l\'application. <b>Choisissez un arrêt</b> pour voir ses prochains bus.</p>';
+      list.innerHTML = '<p class="note">La page télécharge les horaires TCAT (2,5 Mo) . '
+        + '<b>Choisissez un arrêt</b> pour voir ses prochains bus.</p>';
       return;
     }
     $('valid').textContent = `Horaires valables du ${fr(gtfs.validFrom)} au ${fr(gtfs.validTo)}. `;
@@ -1553,7 +1573,7 @@ if (typeof module !== 'undefined') module.exports = TCAT;   // so site/selftest.
 
   // --- polling: every 15 s while the page is visible, as the app does ---
   async function poll(manual) {
-    if (busy) return;
+    if (busy || (offline && !liveTime && !manual)) return;   // refused once by the browser: it always will be
     busy = true;
     if (manual) { $('reload').disabled = true; }
     try {
